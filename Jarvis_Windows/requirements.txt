@@ -7,11 +7,16 @@ pynvml
 WMI
 GPUtil
 winotify
+requests
+beautifulsoup4
+pywin32; sys_platform == "win32"
+PyAutoGUI
+pyperclip
+PyGetWindow
+spotipy
 
-# PyAudio is usually required by SpeechRecognition for microphone input.
-# Left out of the strict list above because it needs a compiled PortAudio
-# backend and can fail a plain `pip install` on some Windows setups —
-# see INSTRUCTIONS.md for the install path that actually works.
+# Optional microphone backend: python -m pip install pyaudio
+# Windows wheels include PortAudio; see Instructions.md for compatibility.
 # pyaudio
 
 # --- AI / Convo system (ai/, ai_convo/) ---
@@ -24,3 +29,5 @@ litellm
 # Optional: only needed if you enable the Telegram side of Convo (set
 # TELEGRAM_BOT_TOKEN) — pip install pyTelegramBotAPI
 # pyTelegramBotAPI
+
+# Development only: python -m pip install pytest

@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 import os
 import platform
+import re
 import subprocess
 import time
 from typing import Callable, Mapping
@@ -143,6 +144,11 @@ def launch_application(
     requested = (application_name or "").strip()
     if not requested:
         return LaunchResult(False, requested, "none", "No application name was provided.")
+    if not re.fullmatch(r"[\w .()+-]{1,120}", requested) or re.search(r"(?:^|\s)-{1,2}\w", requested) or re.match(
+            r"^(?:cmd|command|powershell|pwsh|python(?:\d+(?:\.\d+)?)?w?|pyw?|bash|sh|wsl|wt|runas|wscript|cscript|mshta|rundll32|netsh)"
+            r"(?:\.(?:exe|com|cmd|bat))?\s+",
+            requested, re.I):
+        return LaunchResult(False, requested, "none", "Provide an application name, without shell commands or arguments.")
 
     target = resolve_application(requested, known_applications)
     direct = direct_launcher or _launch_direct

@@ -102,7 +102,7 @@ def find_files(
     if max_results < 1:
         raise ValueError("max_results must be at least 1")
 
-    search_roots = roots or default_search_roots()
+    search_roots = default_search_roots() if roots is None else roots
     ranked_matches: list[tuple[int, str, FileMatch]] = []
     term = query.casefold()
 

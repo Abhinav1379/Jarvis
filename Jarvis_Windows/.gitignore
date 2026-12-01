@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.qa.tmp/
+.pytest-tmp/
+.env
+/command_history.json
+/monitor_data.json
+/session.json
+/work_profiles.json
+/layout_work.json
+/ai_convo/chats/*.json
+/ai_convo/chats/*.tmp
+/ai_convo/telegram_sessions.json
+/ai_convo/telegram_sessions.json.tmp
