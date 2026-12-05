@@ -1,27 +1,30 @@
 import os
-import json
 import threading
 import datetime
+import copy
+import math
 from collections import deque
+
+from workflows import fail, ok, write_json
 
 import tkinter as tk
 
 try:
     import psutil
     _HAVE_PSUTIL = True
-except ImportError:
+except (ImportError, OSError):
+    psutil = None
     _HAVE_PSUTIL = False
     print("monitor: psutil not installed, CPU/RAM/battery will be blank. "
           "pip install psutil")
 
 _NVML = False
+_nvml_attempted = False
+_nvml_handle = None
 try:
     import pynvml
-    pynvml.nvmlInit()
-    _nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-    _NVML = True
 except Exception:
-    _nvml_handle = None
+    pynvml = None
 
 try:
     import wmi
@@ -51,8 +54,12 @@ _single = {}
 _last_collect = None
 
 _lock = threading.Lock()
+_collect_lock = threading.Lock()
+_lifecycle_lock = threading.Lock()
 _thread = None
 _stop = None
+_interval = DEFAULT_INTERVAL
+_last_error = None
 
 
 def _now_iso():
@@ -103,6 +110,16 @@ def _cpu_temp():
 
 
 def _gpu():
+    global _NVML, _nvml_attempted, _nvml_handle
+    if not _nvml_attempted:
+        _nvml_attempted = True
+        if pynvml is not None:
+            try:
+                pynvml.nvmlInit()
+                _NVML = True
+                _nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+            except Exception:
+                _nvml_handle = None
     out = {"temp": None, "load": None}
     if _NVML and _nvml_handle is not None:
         try:
@@ -146,31 +163,70 @@ def _battery():
         except Exception:
             b = None
         if b is not None:
-            out["percent"] = round(float(b.percent), 1)
-            out["plugged"] = bool(b.power_plugged)
-            out["charging"] = bool(b.power_plugged)
-            if b.secsleft is not None and b.secsleft >= 0:
-                out["secsleft"] = int(b.secsleft)
-    out["wear"] = _battery_wear()
+            percent = _number(b.percent)
+            out["percent"] = round(percent, 1) if percent is not None else None
+            out["plugged"] = bool(b.power_plugged) if b.power_plugged is not None else None
+            out["charging"] = out["plugged"]
+            seconds = _number(b.secsleft)
+            if seconds is not None and seconds >= 0:
+                out["secsleft"] = int(seconds)
+    if out["percent"] is not None:
+        out["wear"] = _battery_wear()
     return out
+
+
+def _number(value):
+    try:
+        value = float(value) if value is not None and not isinstance(value, bool) else None
+        return value if value is not None and math.isfinite(value) else None
+    except (ValueError, TypeError, OverflowError):
+        return None
 
 
 def _push(key, value):
     _series[key].append({
         "t": _now_iso(),
-        "v": (None if value is None else float(value)),
+        "v": _number(value),
     })
 
 
 def collect_once():
+    with _collect_lock:
+        com_initialized = False
+        try:
+            if _HAVE_WMI:
+                try:
+                    pythoncom.CoInitialize()
+                    com_initialized = True
+                except Exception:
+                    pass
+            return _collect_once()
+        finally:
+            if com_initialized:
+                try:
+                    pythoncom.CoUninitialize()
+                except Exception as e:
+                    print(f"monitor: COM cleanup failed: {e}")
+
+
+def _safe_read(reader, default=None):
+    try:
+        return reader()
+    except Exception as e:
+        print(f"monitor: {reader.__name__ if hasattr(reader, '__name__') else 'sensor'} unavailable: {e}")
+        return default
+
+
+def _collect_once():
     global _last_collect
     now = _now_iso()
 
-    cpu = _cpu_percent()
-    ram = _ram_percent()
-    ctemp = _cpu_temp()
-    gpu = _gpu()
-    bat = _battery()
+    cpu = _safe_read(_cpu_percent)
+    ram = _safe_read(_ram_percent)
+    ctemp = _safe_read(_cpu_temp)
+    gpu = _safe_read(_gpu, {"temp": None, "load": None})
+    bat = _safe_read(_battery, {"percent": None, "charging": None, "plugged": None,
+                                "wear": None, "secsleft": None})
 
     with _lock:
         _push("cpu_percent", cpu)
@@ -182,19 +238,21 @@ def collect_once():
 
         _single["battery_charging"] = {"t": now, "v": bat["charging"]}
         _single["battery_plugged"] = {"t": now, "v": bat["plugged"]}
-        _single["battery_wear_percent"] = {"t": now, "v": bat["wear"]}
-        _single["battery_secsleft"] = {"t": now, "v": bat["secsleft"]}
+        _single["battery_wear_percent"] = {"t": now, "v": _number(bat["wear"])}
+        _single["battery_secsleft"] = {"t": now, "v": _number(bat["secsleft"])}
         _last_collect = now
 
     _write_json()
+    return snapshot()
 
 
 def _write_json():
+    global _last_error
     try:
         with _lock:
             payload = {
                 "updated": _last_collect,
-                "interval_seconds": DEFAULT_INTERVAL,
+                "interval_seconds": _interval,
                 "capacity": CAPACITY,
                 "series": {
                     k: {"unit": UNITS[k], "points": list(_series[k])}
@@ -202,64 +260,123 @@ def _write_json():
                 },
                 "single": dict(_single),
             }
-        with open(DATA_PATH, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
+        write_json(DATA_PATH, payload)
+        _last_error = None
     except Exception as e:
-        print(f"monitor: could not write {DATA_PATH}: {e}")
+        _last_error = f"Could not save monitor data: {e}"
+        print(f"monitor: {_last_error}")
 
 
 def snapshot():
     with _lock:
         return {
-            "series": {k: list(v) for k, v in _series.items()},
-            "single": dict(_single),
+            "series": copy.deepcopy({k: list(v) for k, v in _series.items()}),
+            "single": copy.deepcopy(_single),
             "updated": _last_collect,
+            "interval_seconds": _interval,
+            "error": _last_error,
         }
 
 
-def _loop(interval):
-    if _HAVE_WMI:
-        try:
-            pythoncom.CoInitialize()
-        except Exception:
-            pass
+def status(battery_only=False):
+    snap = snapshot()
+    if not snap["updated"]:
+        if running():
+            return fail("Monitoring has not produced its first sample yet. Try again shortly.", error=snap.get("error"))
+        snap = collect_once()
+    readings = {key: (points[-1]["v"] if points else None) for key, points in snap["series"].items()}
+    readings.update({key: value["v"] for key, value in snap["single"].items()})
+    pct = readings.get("battery_percent")
+    if battery_only and pct is None:
+        return fail("Battery data unavailable: no battery detected or its sensor is unavailable.", readings=readings)
+    lines = []
+    if not battery_only:
+        for key, label in (("cpu_percent", "CPU"), ("ram_percent", "RAM"), ("cpu_temp", "CPU temperature"),
+                           ("gpu_load", "GPU load"), ("gpu_temp", "GPU temperature")):
+            value = readings.get(key)
+            lines.append(f"{label}: {value:g}{UNITS[key]}" if value is not None else f"{label}: unavailable")
+    if pct is not None:
+        plugged = readings.get("battery_plugged")
+        state = "plugged in" if plugged is True else "on battery" if plugged is False else "power state unknown"
+        lines.append(f"Battery: {pct:g}% ({state})")
+        secs = readings.get("battery_secsleft")
+        wear = readings.get("battery_wear_percent")
+        lines.append(f"Battery time left: {_fmt_hms(secs)}" if secs is not None and not plugged else "Battery time left: unavailable")
+        lines.append(f"Battery wear: {wear:g}%" if wear is not None else "Battery wear: unavailable")
+    else:
+        lines.append("Battery: unavailable (no battery or sensor unavailable)")
+    lines.append(f"Last sample: {snap['updated'] or 'unavailable'}; monitoring {'on' if running() else 'off'}.")
+    if snap.get("error"):
+        lines.append(f"Monitor: {snap['error']}")
+    if not any(readings.get(key) is not None for key in SERIES_KEYS):
+        return fail("\n".join(lines), error="sensors unavailable", readings=readings)
+    return ok("\n".join(lines), readings=readings, updated=snap["updated"])
+
+
+def _loop(interval, stop_event):
+    global _last_error
     if _HAVE_PSUTIL:
         try:
             psutil.cpu_percent(interval=None)
         except Exception:
             pass
-    while not _stop.is_set():
+    while not stop_event.is_set():
         try:
             collect_once()
         except Exception as e:
+            _last_error = str(e)
             print(f"monitor: collect error: {e}")
-        _stop.wait(interval)
-    if _HAVE_WMI:
-        try:
-            pythoncom.CoUninitialize()
-        except Exception:
-            pass
+        stop_event.wait(interval)
+
+
+def running():
+    return _thread is not None and _thread.is_alive()
 
 
 def start(interval=DEFAULT_INTERVAL):
-    global _thread, _stop
-    if _thread is not None and _thread.is_alive():
-        return
-    _stop = threading.Event()
-    _thread = threading.Thread(target=_loop, args=(interval,), daemon=True)
-    _thread.start()
+    global _thread, _stop, _interval, _last_error
+    if isinstance(interval, bool) or not isinstance(interval, (int, float)) or not math.isfinite(interval) or not 1 <= interval <= 86400:
+        return fail("Monitor interval must be between 1 and 86400 seconds.")
+    with _lifecycle_lock:
+        if running():
+            if _stop.is_set():
+                return fail("Monitoring is still stopping; try again shortly.")
+            return ok("Monitoring is already running.")
+        _interval = interval
+        _stop = threading.Event()
+        _thread = threading.Thread(target=_loop, args=(interval, _stop), name="jarvis-monitor", daemon=True)
+        try:
+            _thread.start()
+        except RuntimeError as e:
+            _last_error = str(e)
+            return fail(f"Monitoring couldn't start: {e}")
+    return ok("Monitoring started.")
 
 
 def stop():
-    if _stop is not None:
-        _stop.set()
-    if _thread is not None:
-        _thread.join(timeout=5)
-    if _NVML:
-        try:
-            pynvml.nvmlShutdown()
-        except Exception:
-            pass
+    global _NVML, _nvml_attempted, _nvml_handle
+    with _lifecycle_lock:
+        if _stop is not None:
+            _stop.set()
+        if running() and _thread is not threading.current_thread():
+            _thread.join(timeout=2)
+        if running():
+            return fail("Monitoring is still stopping; a sensor query has not finished.")
+        if _collect_lock.acquire(timeout=2):
+            try:
+                if _NVML:
+                    try:
+                        pynvml.nvmlShutdown()
+                    except Exception as e:
+                        return fail(f"Monitoring stopped, but GPU cleanup failed: {e}")
+            finally:
+                _NVML = False
+                _nvml_handle = None
+                _nvml_attempted = False
+                _collect_lock.release()
+        else:
+            return fail("Monitoring is still stopping; a sensor query has not finished.")
+    return ok("Monitoring stopped.")
 
 
 _BG      = "#080b12"
@@ -362,7 +479,7 @@ def _card(cv, x, y, w, h, key, series):
                    fill=_MUTED, font=(_MONO, 9))
 
     vals = [p["v"] for p in series if p["v"] is not None]
-    cur = vals[-1] if vals else None
+    cur = series[-1]["v"] if series else None
     cur_txt = ("--" if cur is None else f"{cur:g}{UNITS[key]}")
     cv.create_text(x + 12, y + 22, anchor="nw", text=cur_txt,
                    fill=style["color"], font=(_MONO, 17, "bold"))
@@ -379,10 +496,8 @@ def _battery_panel(cv, x, y, w, h, snap):
     single = snap["single"]
     bp = snap["series"].get("battery_percent") or []
     pct = None
-    for p in reversed(bp):
-        if p["v"] is not None:
-            pct = p["v"]
-            break
+    if bp:
+        pct = bp[-1]["v"]
     charging = (single.get("battery_charging") or {}).get("v")
     wear = (single.get("battery_wear_percent") or {}).get("v")
     secsleft = (single.get("battery_secsleft") or {}).get("v")
@@ -406,7 +521,7 @@ def _battery_panel(cv, x, y, w, h, snap):
     else:
         cv.create_text(cx, cy - 6, text="--", fill=_MUTED, font=(_MONO, 22, "bold"))
 
-    state = "CHARGING" if charging else "DISCHARGING"
+    state = "PLUGGED IN" if charging else "ON BATTERY"
     if charging is None:
         state = "NO BATTERY"
     cv.create_text(cx, cy + 22, text=state, fill=col, font=(_MONO, 9, "bold"))
@@ -444,7 +559,7 @@ def _redraw():
     cv.create_text(20, 23, anchor="w", text="JARVIS  \u00b7  SYSTEM MONITOR",
                    fill="#00e5ff", font=(_MONO, 14, "bold"))
     cv.create_text(_WIN_W - 20, 23, anchor="e",
-                   text=f"updated {_ago(snap['updated'])}  \u00b7  every {DEFAULT_INTERVAL // 60} min",
+                   text=f"updated {_ago(snap['updated'])}  \u00b7  every {_interval:g}s",
                    fill=_MUTED, font=(_MONO, 9))
 
     pad = 16
