@@ -6,6 +6,9 @@ import subprocess
 import time
 import webbrowser
 from datetime import datetime
+from pathlib import Path
+
+from workflows import write_json
 
 try:
     import win32api, win32con, win32gui, win32process
@@ -14,14 +17,15 @@ try:
     import pyautogui
     import pyperclip
     import pygetwindow as gw
-except ImportError:
+except (ImportError, OSError):
     win32api = win32con = win32gui = win32process = win32com = None
     psutil = pyautogui = pyperclip = gw = None
 
-SESSION_FILE = "session.json"
-WORK_PROFILES_FILE = "work_profiles.json"
-LAYOUT_WORK_FILE = "layout_work.json"
-BLOCKLIST_FILE = "session_blocklist.json"
+_HERE = Path(__file__).resolve().parent
+SESSION_FILE = _HERE / "session.json"
+WORK_PROFILES_FILE = _HERE / "work_profiles.json"
+LAYOUT_WORK_FILE = _HERE / "layout_work.json"
+BLOCKLIST_FILE = _HERE / "session_blocklist.json"
 
 SYSTEM_SKIP = [
     "jarvis", "idle", "cmd", "powershell", "task manager",
@@ -34,7 +38,48 @@ SYSTEM_SKIP = [
 SYSTEM_SKIP_EXACT = ["python", "pythonw"]
 
 _pause_time = [None]
-_pending_overwrite = {"name": None, "data": None, "file": None}
+_pending_overwrite = {}
+
+
+def _validate_session(session):
+    if not isinstance(session, list):
+        raise ValueError("saved items must be a list")
+    for item in session:
+        if not isinstance(item, dict) or item.get("type") not in {"url", "folder", "notepad", "app"}:
+            raise ValueError("invalid saved item type")
+        if not isinstance(item.get("value"), str) or not item["value"].strip() or "\0" in item["value"]:
+            raise ValueError("invalid saved item value")
+        if item.get("exe") is not None and (not isinstance(item["exe"], str) or "\0" in item["exe"]):
+            raise ValueError("invalid saved executable")
+        rect = item.get("window_rect")
+        if rect is not None and (not isinstance(rect, list) or len(rect) != 4 or
+                                 any(isinstance(v, bool) or not isinstance(v, int) for v in rect)):
+            raise ValueError("invalid window layout")
+        if item.get("chrome_profile") is not None and not isinstance(item["chrome_profile"], str):
+            raise ValueError("invalid Chrome profile")
+
+
+def _read_profiles(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            profiles = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(profiles, dict):
+        raise ValueError(f"{path}: profiles must be an object")
+    names = set()
+    for name, profile in profiles.items():
+        if not isinstance(name, str) or not name.strip() or not isinstance(profile, (dict, list)):
+            raise ValueError(f"{path}: invalid profile")
+        if name.casefold() in names:
+            raise ValueError(f"{path}: duplicate profile name")
+        names.add(name.casefold())
+        _validate_session(profile if isinstance(profile, list) else profile.get("items"))
+        if isinstance(profile, dict):
+            count = profile.get("open_count", 0)
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise ValueError(f"{path}: invalid open count")
+    return profiles
 
 
 def _is_windows():
@@ -51,10 +96,18 @@ def _guard():
 
 def _blocklist():
     try:
-        with open(BLOCKLIST_FILE) as f:
-            return json.load(f)
-    except Exception:
+        with open(BLOCKLIST_FILE, encoding="utf-8") as f:
+            blocklist = json.load(f)
+        if not isinstance(blocklist, dict) or any(
+                not isinstance(blocklist.get(key, []), list) or
+                any(not isinstance(value, str) or not value.strip() for value in blocklist.get(key, []))
+                for key in ("urls", "apps")):
+            raise ValueError("expected URL/app lists containing nonempty strings")
+        return blocklist
+    except FileNotFoundError:
         return {"urls": [], "apps": []}
+    except (OSError, ValueError) as e:
+        raise ValueError(f"Couldn't read the session blocklist: {e}. Capture cancelled.") from e
 
 
 def _window_layout(hwnd):
@@ -129,6 +182,19 @@ def _default_ask_text(prompt):
 
 
 def capture_session(ask_text=None):
+    good, message = _guard()
+    if not good:
+        print(message)
+        return None
+    import pythoncom
+    pythoncom.CoInitialize()
+    try:
+        return _capture_session(ask_text)
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def _capture_session(ask_text=None):
     ok, msg = _guard()
     if not ok:
         print(msg)
@@ -188,7 +254,11 @@ def capture_session(ask_text=None):
                         typed = ask_text(
                             f"Which Chrome profile is this window?\n({title[:60]})\n\nAvailable: {options}"
                         ).strip()
-                        profile = typed if typed in chrome_profiles else "Default"
+                        if not typed:
+                            raise ValueError("Work capture cancelled at the Chrome profile prompt.")
+                        if typed not in chrome_profiles:
+                            raise ValueError(f"Capture cancelled: unknown Chrome profile '{typed}'. Enter a folder name from the list.")
+                        profile = typed
                     else:
                         profile = "Default"
 
@@ -236,6 +306,8 @@ def capture_session(ask_text=None):
                               "window_rect": rect, "chrome_profile": profile}
                     if entry not in session:
                         session.append(entry)
+            except ValueError:
+                raise
             except Exception as e:
                 print(f"browser capture failed ({exe}): {e}")
 
@@ -299,144 +371,118 @@ def capture_session(ask_text=None):
 
 
 def pause_work(ask_text=None):
-    ok, msg = _guard()
-    if not ok:
-        return False, msg, {}
-    session = capture_session(ask_text)
-    if not session:
-        return False, "nothing open to pause", {}
+    good, message = _guard()
+    if not good:
+        return False, message, {}
+    try:
+        if Path(SESSION_FILE).exists():
+            with open(SESSION_FILE, encoding="utf-8") as f:
+                _validate_session(json.load(f))
+        session = capture_session(ask_text)
+        if not session:
+            return False, "nothing open to pause", {}
+        _validate_session(session)
+        write_json(SESSION_FILE, session)
+    except (OSError, ValueError, TypeError) as e:
+        return False, f"Couldn't save the paused session: {e}. Existing data was preserved.", {}
     _pause_time[0] = datetime.now()
-    with open(SESSION_FILE, "w") as f:
-        json.dump(session, f, indent=2)
-    return True, f"paused, {len(session)} items saved", {"items": len(session)}
+    return True, f"Paused session saved: {len(session)} items. Apps remain open.", {"items": len(session)}
 
 
 def continue_work():
-    ok, msg = _guard()
-    if not ok:
-        return False, msg, {}
-
-    info = {}
-    if _pause_time[0] and (datetime.now() - _pause_time[0]).seconds <= 60:
-        info["quick_resume"] = True
-    _pause_time[0] = None
-
+    good, message = _guard()
+    if not good:
+        return False, message, {}
     try:
-        with open(SESSION_FILE) as f:
+        with open(SESSION_FILE, encoding="utf-8") as f:
             session = json.load(f)
-    except json.JSONDecodeError:
-        return False, "session file is corrupted", info
-    except Exception:
-        return False, "nothing saved", info
+        _validate_session(session)
+    except FileNotFoundError:
+        return False, "No paused session saved.", {}
+    except (OSError, ValueError, TypeError) as e:
+        return False, f"Couldn't read the paused session: {e}.", {}
     if not session:
-        return False, "nothing saved", info
-
-    opened = 0
-    for item in session:
-        try:
-            if item["type"] == "url":
-                webbrowser.open(item["value"]); time.sleep(0.5); opened += 1
-            elif item["type"] == "folder":
-                subprocess.Popen(["explorer.exe", item["value"]]); time.sleep(0.3); opened += 1
-            elif item["type"] == "notepad":
-                subprocess.Popen(["notepad.exe", item["value"]]); time.sleep(0.3); opened += 1
-            elif item["type"] == "app":
-                exe = item.get("exe")
-                if exe:
-                    try:
-                        subprocess.Popen(exe); opened += 1
-                    except Exception as e:
-                        print(f"failed to open {exe}: {e}")
-                else:
-                    print(f"no exe stored for '{item['value']}', skipping")
-        except Exception as e:
-            print(f"failed to open {item}: {e}")
-
+        return False, "No paused session saved.", {}
+    info = {"quick_resume": bool(_pause_time[0] and 0 <= (datetime.now() - _pause_time[0]).total_seconds() <= 60)}
+    _pause_time[0] = None
+    opened = _open_session_items(session)
     info.update(opened=opened, total=len(session))
-    return True, f"resuming your work, opened {opened} of {len(session)} items", info
+    return opened == len(session), f"Resumed {opened} of {len(session)} saved items.", info
 
 
-def save_work(name=None, ask_text=None):
-    ok, msg = _guard()
-    if not ok:
-        return False, msg, {}
-    ask_text = ask_text or _default_ask_text
-
-    session = capture_session(ask_text)
-    if not session:
-        return False, "nothing open to save", {}
-    target = LAYOUT_WORK_FILE if _has_layout(session) else WORK_PROFILES_FILE
-
-    if not name:
-        name = ask_text("Name this profile")
-    name = (name or "").strip().lower()
-    if not name:
-        return False, "no name given, save cancelled", {}
-
-    try:
-        with open(target) as f:
-            profiles = json.load(f)
-    except Exception:
-        profiles = {}
-
-    if name in profiles:
-        _pending_overwrite["name"] = name
-        _pending_overwrite["data"] = session
-        _pending_overwrite["file"] = target
-        return False, f"a profile called {name} already exists -- say overwrite to replace it", {"needs_overwrite": True}
-
-    profiles[name] = {
-        "items": session,
-        "created_on": datetime.now().strftime("%Y-%m-%d"),
-        "last_opened": datetime.now().strftime("%Y-%m-%d"),
-        "open_count": 0,
-    }
-    with open(target, "w") as f:
-        json.dump(profiles, f, indent=2)
-
-    tag = " as a layout" if target == LAYOUT_WORK_FILE else ""
-    return True, f"saved{tag} as {name}, {len(session)} items captured", {"items": len(session), "file": target}
-
-
-def handle_overwrite_confirm():
-    if not _pending_overwrite["name"]:
-        return False, "nothing to overwrite", {}
-
-    name = _pending_overwrite["name"]
-    data = _pending_overwrite["data"]
-    target = _pending_overwrite["file"]
-
-    try:
-        with open(target) as f:
-            profiles = json.load(f)
-    except Exception:
-        profiles = {}
-
-    old_count = profiles.get(name, {}).get("open_count", 0)
-    profiles[name] = {
-        "items": data,
-        "created_on": datetime.now().strftime("%Y-%m-%d"),
-        "last_opened": datetime.now().strftime("%Y-%m-%d"),
-        "open_count": old_count,
-    }
-    with open(target, "w") as f:
-        json.dump(profiles, f, indent=2)
-
-    _pending_overwrite["name"] = _pending_overwrite["data"] = _pending_overwrite["file"] = None
-    return True, f"overwritten, {name} updated", {}
+def cancel_overwrite():
+    pending = bool(_pending_overwrite)
+    _pending_overwrite.clear()
+    return pending, "Profile overwrite cancelled." if pending else "No profile overwrite is awaiting confirmation.", {}
 
 
 def _find_profile(name):
-    name = name.lower()
-    for fname in (LAYOUT_WORK_FILE, WORK_PROFILES_FILE):
-        try:
-            with open(fname) as f:
-                profiles = json.load(f)
-        except Exception:
-            continue
-        if name in profiles:
-            return profiles, fname
-    return None, None
+    found = []
+    for filename in (LAYOUT_WORK_FILE, WORK_PROFILES_FILE):
+        profiles = _read_profiles(filename)
+        key = next((key for key in profiles if key.casefold() == name.casefold()), None)
+        if key is not None:
+            found.append((profiles, filename, key))
+    if len(found) > 1:
+        raise ValueError("that profile exists in both profile files; resolve the duplicate before changing it")
+    return found[0] if found else (None, None, None)
+
+
+def save_work(name=None, ask_text=None):
+    cancel_overwrite()
+    good, message = _guard()
+    if not good:
+        return False, message, {}
+    ask_text = ask_text or _default_ask_text
+    name = (name if name is not None else ask_text("Name this profile") or "").strip().casefold()
+    if not name:
+        return False, "No name given; save cancelled.", {}
+    if len(name) > 80 or any(ord(ch) < 32 for ch in name):
+        return False, "Profile names need 1-80 characters without control characters.", {}
+    try:
+        _find_profile(name)
+        session = capture_session(ask_text)
+        if not session:
+            return False, "Nothing open to save.", {}
+        _validate_session(session)
+        existing, filename, key = _find_profile(name)  # Capture may wait on a desktop/profile prompt.
+        if existing is not None:
+            _pending_overwrite.update(name=key, data=session, file=filename,
+                                      original=existing[key], expires=time.monotonic() + 60)
+            return False, f"Profile '{key}' already exists. Say confirm or overwrite within 60 seconds, or cancel.", {"needs_overwrite": True}
+        target = LAYOUT_WORK_FILE if _has_layout(session) else WORK_PROFILES_FILE
+        profiles = _read_profiles(target)
+        today = datetime.now().strftime("%Y-%m-%d")
+        profiles[name] = {"items": session, "created_on": today, "last_opened": None, "open_count": 0}
+        write_json(target, profiles)
+    except (OSError, ValueError, TypeError) as e:
+        return False, f"Couldn't save profile: {e}. Existing profiles were preserved.", {}
+    return True, f"Saved profile '{name}' with {len(session)} items.", {"items": len(session), "file": str(target)}
+
+
+def handle_overwrite_confirm():
+    if not _pending_overwrite:
+        return False, "No profile overwrite is awaiting confirmation.", {}
+    if time.monotonic() >= _pending_overwrite["expires"]:
+        cancel_overwrite()
+        return False, "Profile overwrite expired. Save the profile again to retry.", {}
+    name, target = _pending_overwrite["name"], _pending_overwrite["file"]
+    try:
+        profiles, source, key = _find_profile(name)
+        if source != target or key != name or profiles.get(name) != _pending_overwrite["original"]:
+            cancel_overwrite()
+            return False, "That profile changed while awaiting confirmation. Save it again to retry.", {}
+        old = profiles[name]
+        today = datetime.now().strftime("%Y-%m-%d")
+        profiles[name] = {"items": _pending_overwrite["data"],
+                          "created_on": old.get("created_on", today) if isinstance(old, dict) else today,
+                          "last_opened": old.get("last_opened") if isinstance(old, dict) else None,
+                          "open_count": old.get("open_count", 0) if isinstance(old, dict) else 0}
+        write_json(target, profiles)
+    except (OSError, ValueError, TypeError) as e:
+        return False, f"Couldn't overwrite profile: {e}. The original is preserved; confirm again to retry.", {}
+    cancel_overwrite()
+    return True, f"Profile '{name}' overwritten.", {}
 
 
 def _open_layout_window(urls, rect, profile="Default"):
@@ -501,16 +547,15 @@ def _open_session_items(session):
             remaining.append(item)
             continue
         if item.get("window_state") == "snapped" and item.get("window_rect"):
-            layout_groups.setdefault(tuple(item["window_rect"]), []).append(item)
+            layout_groups.setdefault((item.get("chrome_profile") or "Default", tuple(item["window_rect"])), []).append(item)
         elif item.get("chrome_profile"):
             profile_groups.setdefault(item["chrome_profile"], []).append(item["value"])
         else:
             remaining.append(item)
 
-    for rect, items in layout_groups.items():
+    for (profile, rect), items in layout_groups.items():
         try:
             urls = [it["value"] for it in items]
-            profile = items[0].get("chrome_profile") or "Default"
             opened += _open_layout_window(urls, list(rect), profile)
             time.sleep(0.5)
         except Exception as e:
@@ -531,7 +576,9 @@ def _open_session_items(session):
     for item in remaining:
         try:
             if item["type"] == "url":
-                webbrowser.open(item["value"]); time.sleep(0.5); opened += 1
+                if webbrowser.open(item["value"]):
+                    opened += 1
+                time.sleep(0.5)
             elif item["type"] == "folder":
                 subprocess.Popen(["explorer.exe", item["value"]]); time.sleep(0.3); opened += 1
             elif item["type"] == "notepad":
@@ -539,7 +586,7 @@ def _open_session_items(session):
             elif item["type"] == "app":
                 exe = item.get("exe")
                 if exe:
-                    subprocess.Popen(exe); opened += 1
+                    subprocess.Popen([exe]); opened += 1
                 else:
                     print(f"no exe for '{item['value']}', skipping")
         except Exception as e:
@@ -549,31 +596,37 @@ def _open_session_items(session):
 
 
 def load_work(name):
-    ok, msg = _guard()
-    if not ok:
-        return False, msg, {}
-
-    profiles, source = _find_profile(name)
+    good, message = _guard()
+    if not good:
+        return False, message, {}
+    try:
+        profiles, source, key = _find_profile(name)
+    except (OSError, ValueError, TypeError) as e:
+        return False, f"Couldn't read profiles: {e}.", {}
     if profiles is None:
-        return False, f"no profile called {name} found", {}
-    name_l = name.lower()
-    profile = profiles[name_l]
-
-    info = {}
-    last_opened = profile.get("last_opened")
+        return False, f"No profile called '{name}' found.", {}
+    profile = profiles[key]
+    items = profile if isinstance(profile, list) else profile.get("items", [])
+    if not items:
+        return False, f"Profile '{name}' has no saved items.", {}
+    opened = _open_session_items(items)
+    info = {"opened": opened, "total": len(items)}
+    last_opened = profile.get("last_opened") if isinstance(profile, dict) else None
     if not last_opened:
         info["first_open"] = True
     else:
-        info["days_since_last_opened"] = (datetime.now() - datetime.strptime(last_opened, "%Y-%m-%d")).days
-
-    profile["open_count"] = profile.get("open_count", 0) + 1
-    info["open_count"] = profile["open_count"]
-    profile["last_opened"] = datetime.now().strftime("%Y-%m-%d")
-    profiles[name_l] = profile
-    with open(source, "w") as f:
-        json.dump(profiles, f, indent=2)
-
-    items = profile if isinstance(profile, list) else profile.get("items", [])
-    opened = _open_session_items(items)
-    info.update(opened=opened, total=len(items))
-    return True, f"loaded {name}, opened {opened} of {len(items)} items", info
+        try:
+            info["days_since_last_opened"] = (datetime.now() - datetime.strptime(last_opened, "%Y-%m-%d")).days
+        except (ValueError, TypeError):
+            pass
+    if opened:
+        updated = dict(profile) if isinstance(profile, dict) else {"items": items}
+        updated["open_count"] = updated.get("open_count", 0) + 1
+        updated["last_opened"] = datetime.now().strftime("%Y-%m-%d")
+        profiles[key] = updated
+        info["open_count"] = updated["open_count"]
+        try:
+            write_json(source, profiles)
+        except (OSError, ValueError, TypeError) as e:
+            return False, f"Opened {opened} of {len(items)} items, but couldn't update profile history: {e}.", info
+    return opened == len(items), f"Loaded '{name}': opened {opened} of {len(items)} items.", info
