@@ -37,7 +37,7 @@ def notify(title, msg, silent=True):
 
 
 def online():
-    notify("JARVIS", "Assistant is online and listening.", silent=True)
+    notify("JARVIS", "Assistant is online. Typed commands are available from the tray.", silent=True)
 
 
 def offline():

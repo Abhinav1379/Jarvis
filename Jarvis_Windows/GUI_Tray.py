@@ -1,7 +1,9 @@
 import os
 import queue
 import threading
+import time
 import tkinter as tk
+from tkinter import simpledialog
 
 try:
     import pystray
@@ -17,6 +19,7 @@ import jarvis_main as jarvis
 import voice_main as voice
 import system_monitor as monitor
 import notificationss as notification
+from workflows import write_json
 
 # Convo (ai/ + ai_convo/) is a separate, optional add-on: if litellm (or
 # any AI-side dependency) isn't installed, the rest of JARVIS still runs
@@ -45,11 +48,14 @@ _icon = None
 _ui_queue = queue.Queue()
 
 _history = []
-_history_lock = threading.Lock()
+_history_lock = threading.RLock()
 
 _type_win = None
 _entry = None
 _history_list = None
+_result_box = None
+_last_result_message = "Type a command to see its result here."
+_exiting = False
 
 _controls_win = None
 _btn_listen = None
@@ -65,6 +71,7 @@ _convo_entry = None
 _convo_status = None
 _convo_provider_var = None
 _convo_current_id = None  # currently open conversation, or None (-> auto new chat)
+_convo_sending = False
 
 
 def _post(fn):
@@ -72,7 +79,9 @@ def _post(fn):
 
 
 def _drain_ui_queue():
-    while True:
+    for _ in range(100):  # Let Tk process input between bursts of background results.
+        if _exiting:
+            return
         try:
             fn = _ui_queue.get_nowait()
         except queue.Empty:
@@ -81,7 +90,7 @@ def _drain_ui_queue():
             fn()
         except Exception as e:
             print(f"UI callback failed: {e}")
-    if _root is not None:
+    if _root is not None and not _exiting:
         _root.after(80, _drain_ui_queue)
 
 
@@ -102,11 +111,8 @@ def _load_history():
 
 def _save_history():
     try:
-        import json
         with _history_lock:
-            snapshot = list(_history)
-        with open(HISTORY_PATH, "w", encoding="utf-8") as f:
-            json.dump(snapshot, f, ensure_ascii=False, indent=2)
+            write_json(HISTORY_PATH, _history)
     except Exception as e:
         print(f"could not save history: {e}")
 
@@ -122,7 +128,7 @@ def _remember_command(text):
                 return False
         _history.insert(0, norm)
         del _history[MAX_HISTORY:]
-    _save_history()
+        _save_history()
     return True
 
 
@@ -132,21 +138,59 @@ def run_command(text, on_done=None):
         if not cmd:
             return
         print(f"\nYou: {cmd}")
-        name = None
+        result = {"success": False, "rule": None}
         try:
-            name = jarvis.dispatch(cmd)
+            result = jarvis.dispatch_result(cmd)
         except Exception as e:
             print(f"command failed: {e}")
-            name = None
+            _post(lambda message=str(e): _display_result({"message": f"Command failed: {message}"}))
 
         added = False
-        if name and name != "fallback":
+        name = result.get("rule")
+        if result.get("success") and name and name != "fallback":
             added = _remember_command(cmd)
 
         if on_done is not None:
             _post(lambda: on_done(name, added))
 
-    threading.Thread(target=worker, daemon=True).start()
+    thread = threading.Thread(target=worker, name="jarvis-command", daemon=True)
+    try:
+        thread.start()
+    except RuntimeError as e:
+        _post(lambda message=str(e): _display_result({"message": f"Command couldn't start: {message}"}))
+    return thread
+
+
+def _display_result(result):
+    global _last_result_message
+    _last_result_message = result.get("message", "")
+    if _result_box is not None:
+        _result_box.config(state="normal")
+        _result_box.delete("1.0", tk.END)
+        _result_box.insert(tk.END, _last_result_message)
+        _result_box.config(state="disabled")
+
+
+def _ask_profile_text(prompt):
+    if _root is None or _exiting:
+        return ""
+    done = threading.Event()
+    answer = [""]
+    def ask():
+        if done.is_set() or _exiting:
+            done.set()
+            return
+        try:
+            answer[0] = simpledialog.askstring("JARVIS work profile", prompt, parent=_root) or ""
+        finally:
+            done.set()
+    _post(ask)
+    deadline = time.monotonic() + 120
+    while not done.wait(0.1):
+        if _exiting or time.monotonic() >= deadline:
+            done.set()
+            break
+    return answer[0]
 
 
 def _on_cmd_done(name, added):
@@ -155,11 +199,11 @@ def _on_cmd_done(name, added):
 
 
 def _show_type_window():
-    global _type_win, _entry, _history_list
+    global _type_win, _entry, _history_list, _result_box
     if _type_win is None:
         _type_win = tk.Toplevel(_root)
         _type_win.title("JARVIS - Command")
-        _type_win.geometry("440x380")
+        _type_win.geometry("500x520")
         _type_win.minsize(320, 260)
         _type_win.protocol("WM_DELETE_WINDOW", _type_win.withdraw)
 
@@ -185,6 +229,9 @@ def _show_type_window():
             text="Double-click a past command to run it again",
             fg="#666",
         ).pack(pady=(0, 6))
+        _result_box = tk.Text(_type_win, height=9, wrap="word", state="disabled")
+        _result_box.pack(fill="both", padx=8, pady=(0, 8))
+        _display_result({"message": _last_result_message})
 
     _refresh_history_list()
     _type_win.deiconify()
@@ -386,7 +433,11 @@ def _convo_new_chat():
     global _convo_current_id
     if not _CONVO_AVAILABLE:
         return
-    _convo_current_id = convo.new_chat()
+    try:
+        _convo_current_id = convo.new_chat()
+    except (OSError, ValueError) as error:
+        _append_convo_line("Jarvis", f"Couldn't create the chat: {error}")
+        return
     _refresh_convo_sidebar()
     _render_conversation(convo.get_chat(_convo_current_id))
     if _convo_entry is not None:
@@ -399,7 +450,13 @@ def _convo_rename_selected():
     import tkinter.simpledialog as simpledialog
     new_title = simpledialog.askstring("Rename chat", "New title:", parent=_convo_win)
     if new_title:
-        convo.rename_chat(_convo_current_id, new_title)
+        try:
+            if not convo.rename_chat(_convo_current_id, new_title):
+                _append_convo_line("Jarvis", "That conversation is unavailable; it was not renamed.")
+                return
+        except (OSError, ValueError) as error:
+            _append_convo_line("Jarvis", f"Couldn't rename the chat: {error}")
+            return
         _refresh_convo_sidebar()
 
 
@@ -410,18 +467,30 @@ def _convo_delete_selected():
     import tkinter.messagebox as messagebox
     if not messagebox.askyesno("Delete chat", "Delete this conversation? This can't be undone."):
         return
-    convo.delete_chat(_convo_current_id)
+    try:
+        if not convo.delete_chat(_convo_current_id):
+            _append_convo_line("Jarvis", "Couldn't delete that conversation. Its index may need repair.")
+            return
+    except (OSError, ValueError) as error:
+        _append_convo_line("Jarvis", f"Couldn't delete the chat: {error}")
+        return
     _convo_current_id = None
     _refresh_convo_sidebar()
     _render_conversation(None)
 
 
 def _submit_convo_message():
+    global _convo_sending
     if _convo_entry is None or not _CONVO_AVAILABLE:
+        return
+    if _convo_sending:
+        if _convo_status is not None:
+            _convo_status.config(text="Wait for the current reply before sending another message.")
         return
     text = _convo_entry.get().strip()
     if not text:
         return
+    _convo_sending = True
     _convo_entry.delete(0, tk.END)
     _append_convo_line("You", text)
 
@@ -435,6 +504,8 @@ def _submit_convo_message():
 
         def on_token(chunk):
             def ui():
+                if _convo_current_id != conv_id_snapshot:
+                    return
                 if not stream_state["started"]:
                     _start_convo_stream_line("Jarvis")
                     stream_state["started"] = True
@@ -451,19 +522,27 @@ def _submit_convo_message():
             conv_id, reply, prov_name, model_name = conv_id_snapshot, f"[error: {e}]", None, None
 
         def done():
-            global _convo_current_id
-            _convo_current_id = conv_id
-            if not stream_state["started"]:
-                _append_convo_line("Jarvis", reply)
-            else:
-                _finish_convo_stream_line()
-            if prov_name and _convo_status is not None:
-                _convo_status.config(text=f"{prov_name} · {model_name}")
+            global _convo_current_id, _convo_sending
+            _convo_sending = False
+            if _convo_current_id == conv_id_snapshot:
+                _convo_current_id = conv_id
+                if prov_name:
+                    # Reload the saved reply in case selection changed during streaming.
+                    _render_conversation(convo.get_chat(conv_id))
+                else:
+                    if stream_state["started"]:
+                        _finish_convo_stream_line()
+                    _append_convo_line("Jarvis", reply)
             _refresh_convo_sidebar()
 
         _post(done)
 
-    threading.Thread(target=worker, daemon=True).start()
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except RuntimeError as error:
+        _convo_sending = False
+        _convo_entry.insert(0, text)
+        _append_convo_line("Jarvis", f"Couldn't start the reply: {error}")
 
 
 def _show_controls_window():
@@ -607,14 +686,24 @@ def _build_menu():
 
 
 def _exit_app():
+    global _exiting
+    if _exiting:
+        return
+    _exiting = True
+    try:
+        jarvis.shutdown()
+    except Exception as e:
+        print(f"workflow shutdown error: {e}")
     try:
         notification.offline()
     except Exception:
         pass
     try:
-        monitor.stop()
-    except Exception:
-        pass
+        result = monitor.stop()
+        if not result["success"]:
+            print(result["message"])
+    except Exception as e:
+        print(f"monitor shutdown error: {e}")
     try:
         import telegram_convo_bot
         telegram_convo_bot.stop()
@@ -637,44 +726,46 @@ def _exit_app():
 
 
 def main():
-    global _root, _icon
-
+    global _root, _icon, _exiting
+    _exiting = False
     _load_history()
-
-    _root = tk.Tk()
+    try:
+        _root = tk.Tk()
+    except tk.TclError as e:
+        raise SystemExit(f"The tray needs a working Tcl/Tk installation for this Python interpreter: {e}") from e
     _root.withdraw()
     _root.title("JARVIS")
     _root.after(80, _drain_ui_queue)
-
-    voice.start_listening(lambda cmd: run_command(cmd, on_done=_on_cmd_done))
-
-    monitor.start()
-    notification.online()
-
-    # Optional: Telegram side of Convo, only if a bot token is configured.
-    # Runs in-process (as a thread) so it shares this process's ai_convo
-    # file lock with the desktop Convo window instead of racing it from
-    # a separate process.
     try:
-        import telegram_convo_bot
-        if os.environ.get("TELEGRAM_BOT_TOKEN"):
-            telegram_convo_bot.start_bot_in_thread()
-    except Exception as e:
-        print(f"Telegram Convo bot not started: {e}")
-
-    _icon = pystray.Icon("jarvis", _make_icon_image(), "JARVIS", menu=_build_menu())
-    _icon.run_detached()
-
-    print("JARVIS running in the tray. "
-          "Left-click the icon to type, right-click for controls.")
-
-    try:
+        jarvis.initialize(on_result=lambda result: _post(lambda: _display_result(result)),
+                          ask_text=_ask_profile_text)
+        try:
+            good, message = voice.start_listening(lambda cmd: run_command(cmd, on_done=_on_cmd_done))
+        except Exception as e:
+            good, message = False, f"Voice input couldn't start: {e}. Typed commands remain available."
+        if not good:
+            print(message)
+            _display_result({"message": message})
+        try:
+            result = monitor.start()
+        except Exception as e:
+            result = {"success": False, "message": f"Monitoring couldn't start: {e}."}
+        if not result["success"]:
+            print(result["message"])
+            _display_result(result)
+        notification.online()
+        try:
+            import telegram_convo_bot
+            if os.environ.get("TELEGRAM_BOT_TOKEN"):
+                telegram_convo_bot.start_bot_in_thread()
+        except Exception as e:
+            print(f"Telegram Convo bot not started: {e}")
+        _icon = pystray.Icon("jarvis", _make_icon_image(), "JARVIS", menu=_build_menu())
+        _icon.run_detached()
+        print("JARVIS running in the tray. Right-click for typed commands and controls.")
         _root.mainloop()
     finally:
-        try:
-            voice.shutdown()
-        except Exception:
-            pass
+        _exit_app()
 
 
 if __name__ == "__main__":

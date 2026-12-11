@@ -3,8 +3,14 @@ import time
 import difflib
 import threading
 
-import speech_recognition as sr
-import pyttsx3
+try:
+    import speech_recognition as sr
+except (ImportError, OSError):
+    sr = None
+try:
+    import pyttsx3
+except (ImportError, OSError):
+    pyttsx3 = None
 
 
 WAKE_WORDS = ("jarvis", "jarvi", "jarvish", "charvis", "jarvus", "jervis", "jarvez")
@@ -26,11 +32,16 @@ _speaking_enabled = True
 
 _listen_thread = None
 _stop_event = None
-_recognizer = sr.Recognizer()
+_recognizer = sr.Recognizer() if sr else None
+if _recognizer is not None:
+    _recognizer.operation_timeout = 10
 _microphone = None
 _noise_adjusted = False
+_service_error_reported = False
 
 _tts_lock = threading.Lock()
+_tts_active = threading.Event()
+_tts_epoch = 0
 
 
 def is_listening_enabled():
@@ -61,16 +72,30 @@ def set_voice(enabled):
 
 
 def speak(text):
+    global _tts_epoch
     if not text or not is_speaking_enabled():
         return
+    if pyttsx3 is None:
+        return
     with _tts_lock:
+        if not is_speaking_enabled():
+            return
+        engine = None
+        _tts_epoch += 1
+        _tts_active.set()
         try:
             engine = pyttsx3.init()
             engine.say(text)
             engine.runAndWait()
-            engine.stop()
         except Exception as e:
             print(f"speak() failed: {e}")
+        finally:
+            if engine is not None:
+                try:
+                    engine.stop()
+                except Exception as e:
+                    print(f"speech cleanup failed: {e}")
+            _tts_active.clear()
 
 
 def _greeting():
@@ -99,20 +124,34 @@ def _strip_wake_word(text):
 
 
 def _is_stop(text):
-    return re.search(r'\bstop\b', text.lower()) is not None
+    return re.fullmatch(r'(?:please\s+)?stop(?:\s+now)?[.!?]*', text.strip(), re.I) is not None
 
 
 def _listen_once(source, timeout):
-    """One blocking capture + transcription. Returns lowercased text or None."""
+    """Discard captures overlapping speech, including asynchronous reminders."""
+    global _service_error_reported
+    if _tts_active.is_set():
+        time.sleep(0.05)
+        return None
+    epoch = _tts_epoch
     try:
         audio = _recognizer.listen(
             source, timeout=timeout, phrase_time_limit=PHRASE_TIME_LIMIT
         )
     except sr.WaitTimeoutError:
         return None
+    if _tts_active.is_set() or epoch != _tts_epoch:
+        return None
     try:
-        return _recognizer.recognize_google(audio).lower()
-    except (sr.UnknownValueError, sr.RequestError):
+        text = _recognizer.recognize_google(audio)
+        _service_error_reported = False
+        return text if not _tts_active.is_set() and epoch == _tts_epoch else None
+    except sr.UnknownValueError:
+        return None
+    except sr.RequestError as e:
+        if not _service_error_reported:
+            print(f"Speech service unavailable: {e}. Typed commands remain available.")
+            _service_error_reported = True
         return None
 
 
@@ -132,6 +171,8 @@ def _session(on_command, source, stop_event):
     # ---- PHASE 1: IDLE, wait for wake word ----
     while not stop_event.is_set() and is_listening_enabled():
         text = _listen_once(source, IDLE_LISTEN_TIMEOUT)
+        if stop_event.is_set() or not is_listening_enabled():
+            return
         if not text:
             continue
 
@@ -141,10 +182,14 @@ def _session(on_command, source, stop_event):
 
         # ---- wake word heard ----
         speak(_greeting())
+        if stop_event.is_set() or not is_listening_enabled():
+            return
 
         # inline command, e.g. "jarvis open spotify"
         if remainder:
             _dispatch(on_command, remainder)
+            if _is_stop(remainder):
+                continue
 
         # ---- PHASE 2: COMMAND LOOP (no wake word needed) ----
         last_cmd = time.monotonic()
@@ -153,13 +198,20 @@ def _session(on_command, source, stop_event):
                 break  # went quiet — drop back to idle
 
             query = _listen_once(source, CMD_LISTEN_TIMEOUT)
-            if not query:
+            if stop_event.is_set() or not is_listening_enabled():
+                return
+            if not query or not query.strip():
                 continue
+
+            if _strip_wake_word(query.split()[0]) is not None:
+                query = _strip_wake_word(query)
+                if not query:
+                    continue
 
             print(f"You said: {query}")
 
             if _is_stop(query):
-                speak("Command mode off.")
+                _dispatch(on_command, query)
                 break  # back to PHASE 1
 
             last_cmd = time.monotonic()
@@ -178,7 +230,7 @@ def _listen_loop(on_command, stop_event):
         try:
             if _microphone is None:
                 _microphone = sr.Microphone()
-        except OSError as e:
+        except Exception as e:
             print(f"no microphone available: {e}")
             stop_event.wait(timeout=2.0)
             continue
@@ -191,7 +243,7 @@ def _listen_loop(on_command, stop_event):
                     )
                     _noise_adjusted = True
                 _session(on_command, source, stop_event)
-        except OSError as e:
+        except Exception as e:
             print(f"microphone error: {e}")
             _microphone = None
             _noise_adjusted = False
@@ -199,14 +251,28 @@ def _listen_loop(on_command, stop_event):
 
 
 def start_listening(on_command):
-    global _listen_thread, _stop_event
+    global _listen_thread, _stop_event, _service_error_reported
     if _listen_thread is not None and _listen_thread.is_alive():
-        return
+        if _stop_event is not None and _stop_event.is_set():
+            return False, "Voice input is still stopping; try again shortly."
+        return True, "Voice input is already running."
+    if sr is None:
+        return False, "Voice input unavailable: install SpeechRecognition and PyAudio. Typed commands remain available."
+    try:
+        sr.Microphone.get_pyaudio()
+    except (ImportError, AttributeError, OSError) as e:
+        return False, f"Voice input unavailable: {e}. Typed commands remain available."
     _stop_event = threading.Event()
+    _service_error_reported = False
     _listen_thread = threading.Thread(
         target=_listen_loop, args=(on_command, _stop_event), daemon=True
     )
-    _listen_thread.start()
+    try:
+        _listen_thread.start()
+    except RuntimeError as e:
+        _listen_thread = None
+        return False, f"Voice input couldn't start: {e}. Typed commands remain available."
+    return True, "Voice input started."
 
 
 def stop_listening():
@@ -214,10 +280,14 @@ def stop_listening():
     if _stop_event is not None:
         _stop_event.set()
     if _listen_thread is not None:
-        _listen_thread.join(timeout=CMD_LISTEN_TIMEOUT + 1)
+        if _listen_thread.is_alive() and _listen_thread is not threading.current_thread():
+            _listen_thread.join(timeout=2)
+        if _listen_thread.is_alive():
+            return False, "Voice input is still stopping."
     _listen_thread = None
     _microphone = None
     _noise_adjusted = False
+    return True, "Voice input stopped."
 
 
 def shutdown():
