@@ -11,7 +11,7 @@ from ai import ai_gateway, model_router
 
 
 class SendMessageError(Exception):
-    """Raised when the user's message was saved but the AI call failed.
+    """Raised when the user's message was saved but its reply could not complete.
 
     Carries conv_id so callers (GUI, Telegram) can still switch to /
     display the now-non-empty conversation instead of losing track of
@@ -82,17 +82,20 @@ def send_message(conv_id, text, provider=None, on_token=None):
     if not conv_id:
         conv_id = chat_store.create_conversation()
 
-    chat_store.append_message(conv_id, "user", text)
-
-    conv = chat_store.get_conversation(conv_id)
-    history = [{"role": m["role"], "content": m["content"]} for m in conv["messages"]]
+    if not chat_store.append_message(conv_id, "user", text):
+        raise ValueError("Conversation is unavailable; select or create a chat before sending")
 
     try:
+        conv = chat_store.get_conversation(conv_id)
+        if conv is None:
+            raise ValueError("Conversation became unavailable before a reply could start")
+        history = [{"role": m["role"], "content": m["content"]} for m in conv["messages"]]
         reply, provider_name, model_name = ai_gateway.chat(
             history, provider=provider, stream=bool(on_token), on_token=on_token
         )
+        if not chat_store.append_message(conv_id, "assistant", reply, provider=provider_name, model=model_name):
+            raise ValueError("Conversation became unavailable before the reply could be saved")
     except Exception as e:
         raise SendMessageError(conv_id, e) from e
 
-    chat_store.append_message(conv_id, "assistant", reply, provider=provider_name, model=model_name)
     return conv_id, reply, provider_name, model_name

@@ -28,15 +28,20 @@ def _select_candidates(provider):
 def _run_streaming(mod, messages, kwargs, on_token):
     text = ""
     response = litellm.completion(messages=messages, **kwargs)
-    for chunk in response:
-        delta = None
-        try:
-            delta = chunk.choices[0].delta.content
-        except (AttributeError, IndexError):
+    try:
+        for chunk in response:
             delta = None
-        if delta:
-            text += delta
-            on_token(delta)
+            try:
+                delta = chunk.choices[0].delta.content
+            except (AttributeError, IndexError):
+                pass
+            if delta:
+                text += delta
+                on_token(delta)
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
     return text
 
 
@@ -75,6 +80,8 @@ def chat(messages, provider=None, model=None, stream=False, on_token=None):
                     text = _run_streaming(mod, plain, kwargs, on_token)
                 else:
                     text = _run_blocking(mod, plain, kwargs)
+                if not isinstance(text, str) or not text.strip():
+                    raise ValueError("provider returned an empty or non-text reply")
                 return text, mod.NAME, resolved_model
             except Exception as e:
                 errors.append(f"{mod.NAME} (attempt {attempt + 1}): {e}")
