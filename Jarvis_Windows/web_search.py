@@ -131,7 +131,12 @@ def normal_search(
 
 
 def _decode_result_url(raw_url: str) -> str:
-    parsed = urlparse(raw_url)
+    if not isinstance(raw_url, str):
+        return ""
+    try:
+        parsed = urlparse(raw_url)
+    except ValueError:
+        return ""
     if "duckduckgo.com" in parsed.netloc and parsed.path.startswith("/l/"):
         redirect_target = dict(parse_qsl(parsed.query)).get("uddg")
         if redirect_target:
@@ -163,12 +168,18 @@ def _canonical_url(url: str) -> str:
 
 
 def _low_value_url(url: str) -> bool:
-    parsed = urlparse(url)
+    if not isinstance(url, str) or any(c.isspace() or ord(c) < 32 for c in url):
+        return True
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname or ""
+        port = parsed.port
+    except ValueError:
+        return True
     host = parsed.netloc.casefold()
     path = parsed.path.casefold()
-    if parsed.scheme not in {"http", "https"} or not host:
+    if parsed.scheme not in {"http", "https"} or not hostname or port == 0:
         return True
-    hostname = parsed.hostname or ""
     if hostname.casefold() == "localhost" or hostname.casefold().endswith(".local"):
         return True
     try:
@@ -271,8 +282,6 @@ def _relevant_sources(
     core_terms = set(_keywords(query)).difference(_GENERIC_RESEARCH_TERMS)
     if not core_terms:
         core_terms = set(_keywords(query))
-    if not core_terms:
-        return list(sources[:max_results])
     minimum_overlap = 1 if len(core_terms) <= 2 else 2
     relevant: list[SearchSource] = []
     for source in sources:
@@ -483,7 +492,7 @@ _STOP_WORDS = {
 def _keywords(text: str) -> list[str]:
     return [
         token
-        for token in re.findall(r"[^\W_][^\W_'-]*(?:['-][^\W_]+)*", text.casefold())
+        for token in re.findall(r"[a-zA-Z0-9][a-zA-Z0-9'-]+", text.casefold())
         if token not in _STOP_WORDS and len(token) >= 2
     ]
 

@@ -10,7 +10,7 @@ as the desktop UI, so switching between Telegram and desktop for the
 same conversation id sees the same history.
 
 Runs as a background thread inside GUI_Tray's process when
-TELEGRAM_BOT_TOKEN is set (see GUI_Tray.main()), so it shares that
+TELEGRAM_BOT_TOKEN and TELEGRAM_ALLOWED_USER_IDS are configured, so it shares that
 process's ai_convo file lock with the desktop UI. It can also be run
 standalone (`python telegram_convo_bot.py`) if you only want the
 Telegram side — just note that running it as a *separate* process at
@@ -23,6 +23,7 @@ case, but worth knowing.
 import os
 import json
 import threading
+from functools import wraps
 
 try:
     import telebot
@@ -87,9 +88,25 @@ def _build_bot():
     if telebot is None:
         raise RuntimeError("pyTelegramBotAPI not installed (pip install pyTelegramBotAPI)")
 
+    try:
+        allowed = {int(value.strip()) for value in os.environ.get("TELEGRAM_ALLOWED_USER_IDS", "").split(",")}
+        if not allowed or any(identifier <= 0 for identifier in allowed):
+            raise ValueError("IDs must be positive")
+    except ValueError as error:
+        raise RuntimeError("Set TELEGRAM_ALLOWED_USER_IDS to the numeric user IDs allowed to access your chats") from error
+
+    def allowed_user(handler):
+        @wraps(handler)
+        def checked(update):
+            identifier = getattr(getattr(update, "from_user", None), "id", None)
+            if type(identifier) is int and identifier in allowed:
+                return handler(update)
+        return checked
+
     bot = telebot.TeleBot(token, parse_mode=None)
 
     @bot.message_handler(commands=["start"])
+    @allowed_user
     def _start(message):
         bot.reply_to(
             message,
@@ -102,12 +119,18 @@ def _build_bot():
         )
 
     @bot.message_handler(commands=["newchat"])
+    @allowed_user
     def _newchat(message):
-        conv_id = convo.new_chat()
+        try:
+            conv_id = convo.new_chat()
+        except (OSError, ValueError) as error:
+            bot.reply_to(message, f"Couldn't create the chat: {error}")
+            return
         _set_current_chat(message.chat.id, conv_id)
         bot.reply_to(message, "Started a new chat. Send a message.")
 
     @bot.message_handler(commands=["chats"])
+    @allowed_user
     def _chats(message):
         chats = convo.list_chats()
         if not chats:
@@ -119,13 +142,18 @@ def _build_bot():
         bot.reply_to(message, "Your chats:", reply_markup=markup)
 
     @bot.callback_query_handler(func=lambda call: call.data.startswith("open:"))
+    @allowed_user
     def _open_chat(call):
         conv_id = call.data.split(":", 1)[1]
+        if convo.get_chat(conv_id) is None:
+            bot.answer_callback_query(call.id, "That conversation is unavailable.")
+            return
         _set_current_chat(call.message.chat.id, conv_id)
         bot.answer_callback_query(call.id, "Switched.")
         bot.send_message(call.message.chat.id, "Continuing that chat. Send a message.")
 
     @bot.message_handler(commands=["rename"])
+    @allowed_user
     def _rename(message):
         conv_id = _current_chat(message.chat.id)
         if not conv_id:
@@ -135,20 +163,34 @@ def _build_bot():
         if not new_title:
             bot.reply_to(message, "Usage: /rename <new title>")
             return
-        convo.rename_chat(conv_id, new_title)
+        try:
+            if not convo.rename_chat(conv_id, new_title):
+                bot.reply_to(message, "That conversation is unavailable; it was not renamed.")
+                return
+        except (OSError, ValueError) as error:
+            bot.reply_to(message, f"Couldn't rename the chat: {error}")
+            return
         bot.reply_to(message, "Renamed.")
 
     @bot.message_handler(commands=["delete"])
+    @allowed_user
     def _delete(message):
         conv_id = _current_chat(message.chat.id)
         if not conv_id:
             bot.reply_to(message, "No active chat to delete.")
             return
-        convo.delete_chat(conv_id)
+        try:
+            if not convo.delete_chat(conv_id):
+                bot.reply_to(message, "Couldn't delete that conversation. Its index may need repair.")
+                return
+        except (OSError, ValueError) as error:
+            bot.reply_to(message, f"Couldn't delete the chat: {error}")
+            return
         _set_current_chat(message.chat.id, None)
         bot.reply_to(message, "Deleted.")
 
     @bot.message_handler(func=lambda m: True, content_types=["text"])
+    @allowed_user
     def _on_text(message):
         conv_id = _current_chat(message.chat.id)
         try:
@@ -168,7 +210,7 @@ def _build_bot():
 
 def start_bot_in_thread():
     """Start polling in a daemon thread. Safe to call multiple times —
-    a no-op if already running. Raises if TELEGRAM_BOT_TOKEN is unset
+    a no-op if already running. Raises if token/user allowlist is unset or invalid,
     or pyTelegramBotAPI isn't installed; callers should wrap this in a
     try/except (GUI_Tray.main() does)."""
     global _bot, _bot_thread
